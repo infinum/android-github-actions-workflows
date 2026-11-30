@@ -23,6 +23,23 @@ from typing import Optional
 
 
 CLASSPATH_SUFFIXES = ("CompileClasspath", "RuntimeClasspath")
+# The main source set of a plain `java-library` / `kotlin("jvm")` module has no
+# variant prefix, so its resolved classpaths are named with a lowercase leading
+# letter and match neither suffix above. They are exactly what `maven-publish`
+# maps into the published pom, so they ship.
+#
+# Matched by exact name, not a case-insensitive suffix: a real
+# `gradle :module:dependencies` run on such a module also emits
+# kotlinCompilerClasspath, kotlinCompilerPluginClasspath[Main|Test],
+# kotlinBuildToolsApiClasspath, kotlinAbiValidationCompatClasspath,
+# kotlinKlibCommonizerClasspath, kotlinNativeCompilerPluginClasspath,
+# kaptClasspath_kapt<SourceSet> and _agp_internal_<variant>_kspClasspath, none
+# of which ship. A looser match would pull those into the classpath branch,
+# which runs BEFORE the codegen branch and would shadow it. Every other source
+# set — test, testFixtures, custom ones, every AGP variant — already yields a
+# CamelCase `<prefix>CompileClasspath`/`<prefix>RuntimeClasspath`, so these two
+# names are the whole gap.
+JVM_MAIN_CLASSPATHS = ("compileClasspath", "runtimeClasspath")
 CODEGEN_PREFIXES = (
     "hiltAnnotationProcessor",  # check before annotationProcessor
     "kotlinCompilerPluginClasspath",
@@ -58,7 +75,11 @@ def matches_trusted_pattern(coord: str, patterns: list) -> bool:
 
 def extract_classpath_variant(name: str) -> Optional[str]:
     """Returns variant prefix (possibly empty for Java main source set) when
-    `name` ends with a classpath suffix; None otherwise."""
+    `name` is a resolved compile/runtime classpath; None otherwise."""
+    if name in JVM_MAIN_CLASSPATHS:
+        # Main source set of a plain JVM module — no variant prefix. The empty
+        # variant is production (`is_production_variant("")` returns True).
+        return ""
     for suffix in CLASSPATH_SUFFIXES:
         if name.endswith(suffix):
             return name[: -len(suffix)]

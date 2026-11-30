@@ -59,6 +59,32 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(cat.extract_classpath_variant("CompileClasspath"), "")
         self.assertIsNone(cat.extract_classpath_variant("implementation"))
 
+    def test_extract_classpath_variant_jvm_main_source_set(self):
+        # A plain `java-library` / `kotlin("jvm")` module names its main source
+        # set's resolved classpaths in lowercase, with no variant prefix. Those
+        # are what `maven-publish` turns into the published pom.
+        self.assertEqual(cat.extract_classpath_variant("compileClasspath"), "")
+        self.assertEqual(cat.extract_classpath_variant("runtimeClasspath"), "")
+
+    def test_extract_classpath_variant_ignores_build_tooling_classpaths(self):
+        # Every one of these is emitted by a real `gradle :module:dependencies`
+        # run on a `java-library` module. None of them ships, so none may be
+        # read as a production classpath.
+        for name in (
+            "kotlinCompilerClasspath",
+            "kotlinCompilerPluginClasspath",
+            "kotlinCompilerPluginClasspathMain",
+            "kotlinBuildToolsApiClasspath",
+            "kotlinAbiValidationCompatClasspath",
+            "kotlinKlibCommonizerClasspath",
+            "kotlinNativeCompilerPluginClasspath",
+            "kaptClasspath_kaptKotlin",
+            "_agp_internal_devDebug_kspClasspath",
+            "classpath",
+        ):
+            with self.subTest(config=name):
+                self.assertIsNone(cat.extract_classpath_variant(name))
+
     def test_extract_codegen_variant(self):
         self.assertEqual(cat.extract_codegen_variant("kapt"), ("kapt", ""))
         self.assertEqual(cat.extract_codegen_variant("kspDevDebug"), ("ksp", "DevDebug"))
@@ -263,6 +289,69 @@ def _project_entry(build: str, reachable: bool, configs: dict) -> dict:
     return {"build": build, "reachable": reachable, "configurations": configs}
 
 
+class TestJvmMainSourceSetClasspaths(unittest.TestCase):
+    """A plain JVM module's `compileClasspath` / `runtimeClasspath` are the
+    configurations `maven-publish` maps into the published pom. They must be
+    treated as production, not swept into the build-tooling fallback."""
+
+    def test_directly_declared_in_jvm_runtime_classpath_is_unsafe(self):
+        o = occ("runtimeClasspath", "project", ["com.google.guava:guava:33.6.0-jre"])
+        verdict, reason = cat.categorize_occurrence(
+            o, "com.google.guava:guava", DEFAULT_CONFIG, {})
+        self.assertEqual(verdict, "unsafe", reason)
+        self.assertIn("production classpath", reason)
+
+    def test_directly_declared_in_jvm_compile_classpath_is_unsafe(self):
+        o = occ("compileClasspath", "project", ["com.google.guava:guava:33.6.0-jre"])
+        verdict, reason = cat.categorize_occurrence(
+            o, "com.google.guava:guava", DEFAULT_CONFIG, {})
+        self.assertEqual(verdict, "unsafe", reason)
+        self.assertIn("production classpath", reason)
+
+    def test_jvm_main_classpath_honours_the_production_scope_opt_in(self):
+        # With `production` opted in and a trusted+current top-level, the
+        # trusted-source rule applies here exactly as it does for
+        # `releaseRuntimeClasspath`.
+        o = occ("runtimeClasspath", "project", ["com.google.dagger:hilt-android:2.51"])
+        currency = {"com.google.dagger:hilt-android:2.51": {"current": True}}
+        verdict, reason = cat.categorize_occurrence(
+            o, "com.google.guava:guava",
+            merge_config(trusted_source_scopes=["buildscript", "production"]),
+            currency)
+        self.assertEqual(verdict, "safe", reason)
+
+    def test_test_source_set_classpaths_are_still_safe(self):
+        # `is_test_config` runs before the classpath check, so the lowercase
+        # test classpaths must keep their test verdict.
+        for name in ("testCompileClasspath", "testRuntimeClasspath"):
+            with self.subTest(config=name):
+                o = occ(name, "project", ["junit:junit:4.13.2"])
+                verdict, reason = cat.categorize_occurrence(
+                    o, "org.hamcrest:hamcrest-core", DEFAULT_CONFIG, {})
+                self.assertEqual(verdict, "safe", reason)
+                self.assertIn("test source set", reason)
+
+    def test_build_tooling_classpaths_are_still_safe(self):
+        for name in ("kotlinCompilerClasspath", "kotlinBuildToolsApiClasspath",
+                     "kotlinAbiValidationCompatClasspath", "detekt",
+                     "dokkaHtmlPlugin"):
+            with self.subTest(config=name):
+                o = occ(name, "project", ["com.example:tool:1.0"])
+                verdict, reason = cat.categorize_occurrence(
+                    o, "com.google.guava:guava", DEFAULT_CONFIG, {})
+                self.assertEqual(verdict, "safe", reason)
+                self.assertIn("build-tooling configuration", reason)
+
+    def test_codegen_classpath_still_routes_to_the_codegen_branch(self):
+        # `kotlinCompilerPluginClasspath` must not be captured by the classpath
+        # branch, which runs first and would shadow the codegen branch.
+        o = occ("kotlinCompilerPluginClasspath", "project", ["com.example:plugin:1.0"])
+        verdict, reason = cat.categorize_occurrence(
+            o, "com.google.guava:guava", DEFAULT_CONFIG, {})
+        self.assertEqual(verdict, "unsafe", reason)
+        self.assertIn("production codegen", reason)
+
+
 class TestUnreachableVerdict(unittest.TestCase):
     def test_dismiss_when_only_in_unreachable_modules(self):
         # The vuln coord appears only in `:foreign:sample`, marked unreachable.
@@ -363,3 +452,43 @@ class TestUnreachableVerdict(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestJvmMainSourceSetEndToEnd(unittest.TestCase):
+    def test_directly_declared_jvm_runtime_classpath_skips(self):
+        # Regression for the published-library case: every module of a
+        # `java-library` project resolves `compileClasspath`/`runtimeClasspath`
+        # and nothing else, so before the fix the whole project was invisible
+        # to the production check and every alert auto-dismissed.
+        dep_map = {
+            "projects": {
+                ":processor": {
+                    "configurations": {
+                        "runtimeClasspath": {"allDeps": [
+                            {"id": "com.google.guava:guava:33.6.0-jre",
+                             "topLevels": ["com.google.guava:guava:33.6.0-jre"]}
+                        ]}
+                    }
+                }
+            }
+        }
+        out = _run_main(dep_map, _maven_alert("com.google.guava:guava"))
+        self.assertTrue(out.startswith("skip\t"), out)
+        self.assertIn(":processor", out)
+
+    def test_jvm_test_classpath_alone_still_dismisses(self):
+        dep_map = {
+            "projects": {
+                ":processor": {
+                    "configurations": {
+                        "testRuntimeClasspath": {"allDeps": [
+                            {"id": "com.google.guava:guava:33.6.0-jre",
+                             "topLevels": ["junit:junit:4.13.2"]}
+                        ]}
+                    }
+                }
+            }
+        }
+        out = _run_main(dep_map, _maven_alert("com.google.guava:guava"))
+        self.assertTrue(out.startswith("dismiss\t"), out)
+        self.assertIn("test source sets", out)

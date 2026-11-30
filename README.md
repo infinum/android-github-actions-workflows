@@ -9,6 +9,12 @@ source sets, non-production variants, build tooling (lint, Detekt, Jacoco,
 Dokka, …), or current transitives of trusted Maven groups. Alerts with any
 production-reachable occurrence stay open for human review.
 
+A module's production classpaths are its Android variant classpaths
+(`releaseCompileClasspath`, `releaseRuntimeClasspath`, …) and — for a plain
+`java-library` / `kotlin("jvm")` module — its main source set's
+`compileClasspath` and `runtimeClasspath`, the two configurations
+`maven-publish` maps into the published pom.
+
 ### Architecture
 
 The analysis pipeline is packaged as a **composite action**
