@@ -85,6 +85,20 @@ class TestHelpers(unittest.TestCase):
             with self.subTest(config=name):
                 self.assertIsNone(cat.extract_classpath_variant(name))
 
+    def test_matches_module_pattern(self):
+        self.assertTrue(cat.matches_module_pattern(":sample", [":sample"]))
+        self.assertTrue(cat.matches_module_pattern(":features:a:demo",
+                                                   [":features:*:demo"]))
+        self.assertTrue(cat.matches_module_pattern(":benchmark",
+                                                   [":sample", ":benchmark"]))
+        # An exact pattern must not match by prefix.
+        self.assertFalse(cat.matches_module_pattern(":sample-app", [":sample"]))
+        self.assertFalse(cat.matches_module_pattern(":core", [":sample"]))
+        # Gradle project paths are case-sensitive, so the match must be too.
+        self.assertFalse(cat.matches_module_pattern(":Sample", [":sample"]))
+        # No patterns means no exclusions.
+        self.assertFalse(cat.matches_module_pattern(":sample", []))
+
     def test_extract_codegen_variant(self):
         self.assertEqual(cat.extract_codegen_variant("kapt"), ("kapt", ""))
         self.assertEqual(cat.extract_codegen_variant("kspDevDebug"), ("ksp", "DevDebug"))
@@ -492,3 +506,100 @@ class TestJvmMainSourceSetEndToEnd(unittest.TestCase):
         out = _run_main(dep_map, _maven_alert("com.google.guava:guava"))
         self.assertTrue(out.startswith("dismiss\t"), out)
         self.assertIn("test source sets", out)
+
+
+class TestNonProductionModules(unittest.TestCase):
+    """`non-production-modules` drops whole Gradle modules from the verdict,
+    the same way unreachable included-build modules are dropped."""
+
+    PROD_OCC = {"releaseRuntimeClasspath": {"allDeps": [
+        {"id": "com.vuln:vuln:1.0", "topLevels": ["com.vuln:vuln:1.0"]}
+    ]}}
+
+    def _dep_map(self, *projects):
+        return {"projects": {p: {"configurations": dict(self.PROD_OCC)}
+                             for p in projects},
+                "buildscriptClasspath": {}}
+
+    def test_empty_default_changes_nothing(self):
+        out = _run_main(self._dep_map(":sample"), _maven_alert("com.vuln:vuln"))
+        self.assertTrue(out.startswith("skip\t"), out)
+        self.assertIn(":sample", out)
+
+    def test_exact_path_excludes_the_module(self):
+        out = _run_main(
+            self._dep_map(":sample"), _maven_alert("com.vuln:vuln"),
+            config=merge_config(non_production_modules=[":sample"]))
+        self.assertTrue(out.startswith("dismiss\t"), out)
+        self.assertIn(":sample", out)
+        self.assertIn("non-production module", out)
+
+    def test_glob_excludes_the_module(self):
+        out = _run_main(
+            self._dep_map(":features:billing:demo"),
+            _maven_alert("com.vuln:vuln"),
+            config=merge_config(non_production_modules=[":features:*:demo"]))
+        self.assertTrue(out.startswith("dismiss\t"), out)
+        self.assertIn(":features:billing:demo", out)
+
+    def test_non_matching_module_is_still_judged(self):
+        out = _run_main(
+            self._dep_map(":app"), _maven_alert("com.vuln:vuln"),
+            config=merge_config(non_production_modules=[":sample"]))
+        self.assertTrue(out.startswith("skip\t"), out)
+        self.assertIn(":app", out)
+
+    def test_excluded_module_alongside_a_production_module_still_skips(self):
+        out = _run_main(
+            self._dep_map(":app", ":sample"), _maven_alert("com.vuln:vuln"),
+            config=merge_config(non_production_modules=[":sample"]))
+        self.assertTrue(out.startswith("skip\t"), out)
+        self.assertIn(":app", out)
+        self.assertNotIn(":sample", out)
+
+    def test_ignored_count_is_reported_alongside_a_safe_occurrence(self):
+        dep_map = {
+            "projects": {
+                ":app": {"configurations": {"testImplementation": {"allDeps": [
+                    {"id": "com.vuln:vuln:1.0", "topLevels": ["junit:junit:4.13.2"]}
+                ]}}},
+                ":sample": {"configurations": dict(self.PROD_OCC)},
+            },
+            "buildscriptClasspath": {},
+        }
+        out = _run_main(dep_map, _maven_alert("com.vuln:vuln"),
+                        config=merge_config(non_production_modules=[":sample"]))
+        self.assertTrue(out.startswith("dismiss\t"), out)
+        self.assertIn("1 more occurrence(s) in non-production modules were "
+                      "ignored.", out)
+
+    def test_buildscript_classpath_survives_a_matching_module_glob(self):
+        # `buildscriptClasspath` is keyed by project path but governs the build
+        # itself, so no module glob may filter it away.
+        dep_map = {
+            "projects": {},
+            "buildscriptClasspath": {
+                ":": {"allDeps": [
+                    {"id": "com.vuln:vuln:1.0", "topLevels": ["com.vuln:vuln:1.0"]}
+                ]}
+            },
+        }
+        out = _run_main(dep_map, _maven_alert("com.vuln:vuln"),
+                        config=merge_config(non_production_modules=[":", "*"]))
+        self.assertTrue(out.startswith("skip\t"), out)
+        self.assertIn("Directly declared", out)
+
+    def test_excluded_and_unreachable_are_both_reported(self):
+        dep_map = {
+            "projects": {
+                ":sample": _project_entry("root", True, dict(self.PROD_OCC)),
+                ":foreign:demo": _project_entry("foreign", False,
+                                                dict(self.PROD_OCC)),
+            },
+            "buildscriptClasspath": {},
+        }
+        out = _run_main(dep_map, _maven_alert("com.vuln:vuln"),
+                        config=merge_config(non_production_modules=[":sample"]))
+        self.assertTrue(out.startswith("dismiss\t"), out)
+        self.assertIn(":sample", out)
+        self.assertIn(":foreign:demo", out)
