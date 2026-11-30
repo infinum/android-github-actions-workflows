@@ -1,5 +1,6 @@
 """Unit tests for categorize-alert.py — exercises the 12 cases from the handoff
 plus the helper functions, by calling `categorize_occurrence` directly."""
+import copy
 import io
 import json
 import pathlib
@@ -84,6 +85,20 @@ class TestHelpers(unittest.TestCase):
         ):
             with self.subTest(config=name):
                 self.assertIsNone(cat.extract_classpath_variant(name))
+
+    def test_matches_module_pattern(self):
+        self.assertTrue(cat.matches_module_pattern(":sample", [":sample"]))
+        self.assertTrue(cat.matches_module_pattern(":features:a:demo",
+                                                   [":features:*:demo"]))
+        self.assertTrue(cat.matches_module_pattern(":benchmark",
+                                                   [":sample", ":benchmark"]))
+        # An exact pattern must not match by prefix.
+        self.assertFalse(cat.matches_module_pattern(":sample-app", [":sample"]))
+        self.assertFalse(cat.matches_module_pattern(":core", [":sample"]))
+        # Gradle project paths are case-sensitive, so the match must be too.
+        self.assertFalse(cat.matches_module_pattern(":Sample", [":sample"]))
+        # No patterns means no exclusions.
+        self.assertFalse(cat.matches_module_pattern(":sample", []))
 
     def test_extract_codegen_variant(self):
         self.assertEqual(cat.extract_codegen_variant("kapt"), ("kapt", ""))
@@ -492,3 +507,169 @@ class TestJvmMainSourceSetEndToEnd(unittest.TestCase):
         out = _run_main(dep_map, _maven_alert("com.google.guava:guava"))
         self.assertTrue(out.startswith("dismiss\t"), out)
         self.assertIn("test source sets", out)
+
+
+class TestNonProductionModules(unittest.TestCase):
+    """`non-production-modules` drops whole Gradle modules from the verdict,
+    the same way unreachable included-build modules are dropped."""
+
+    PROD_OCC = {"releaseRuntimeClasspath": {"allDeps": [
+        {"id": "com.vuln:vuln:1.0", "topLevels": ["com.vuln:vuln:1.0"]}
+    ]}}
+
+    def _dep_map(self, *projects):
+        # deepcopy: PROD_OCC is a class attribute, so a shallow copy would
+        # share the inner allDeps list across projects and across test methods.
+        return {"projects": {p: {"configurations": copy.deepcopy(self.PROD_OCC)}
+                             for p in projects},
+                "buildscriptClasspath": {}}
+
+    def test_empty_default_changes_nothing(self):
+        out = _run_main(self._dep_map(":sample"), _maven_alert("com.vuln:vuln"))
+        self.assertTrue(out.startswith("skip\t"), out)
+        self.assertIn(":sample", out)
+
+    def test_exact_path_excludes_the_module(self):
+        out = _run_main(
+            self._dep_map(":sample"), _maven_alert("com.vuln:vuln"),
+            config=merge_config(non_production_modules=[":sample"]))
+        self.assertTrue(out.startswith("dismiss\t"), out)
+        self.assertIn(":sample", out)
+        self.assertIn("non-production module", out)
+
+    def test_glob_excludes_the_module(self):
+        out = _run_main(
+            self._dep_map(":features:billing:demo"),
+            _maven_alert("com.vuln:vuln"),
+            config=merge_config(non_production_modules=[":features:*:demo"]))
+        self.assertTrue(out.startswith("dismiss\t"), out)
+        self.assertIn(":features:billing:demo", out)
+
+    def test_non_matching_module_is_still_judged(self):
+        out = _run_main(
+            self._dep_map(":app"), _maven_alert("com.vuln:vuln"),
+            config=merge_config(non_production_modules=[":sample"]))
+        self.assertTrue(out.startswith("skip\t"), out)
+        self.assertIn(":app", out)
+
+    def test_excluded_module_alongside_a_production_module_still_skips(self):
+        out = _run_main(
+            self._dep_map(":app", ":sample"), _maven_alert("com.vuln:vuln"),
+            config=merge_config(non_production_modules=[":sample"]))
+        self.assertTrue(out.startswith("skip\t"), out)
+        self.assertIn(":app", out)
+        self.assertNotIn(":sample", out)
+
+    def test_ignored_count_is_reported_alongside_a_safe_occurrence(self):
+        dep_map = {
+            "projects": {
+                ":app": {"configurations": {"testImplementation": {"allDeps": [
+                    {"id": "com.vuln:vuln:1.0", "topLevels": ["junit:junit:4.13.2"]}
+                ]}}},
+                ":sample": {"configurations": copy.deepcopy(self.PROD_OCC)},
+            },
+            "buildscriptClasspath": {},
+        }
+        out = _run_main(dep_map, _maven_alert("com.vuln:vuln"),
+                        config=merge_config(non_production_modules=[":sample"]))
+        self.assertTrue(out.startswith("dismiss\t"), out)
+        self.assertIn("Ignored: 1 in non-production modules.", out)
+
+    def test_buildscript_classpath_survives_a_matching_module_glob(self):
+        # `buildscriptClasspath` is keyed by project path but governs the build
+        # itself, so no module glob may filter it away.
+        dep_map = {
+            "projects": {},
+            "buildscriptClasspath": {
+                ":": {"allDeps": [
+                    {"id": "com.vuln:vuln:1.0", "topLevels": ["com.vuln:vuln:1.0"]}
+                ]}
+            },
+        }
+        # `:` is the key the buildscript classpath is stored under, and it is
+        # a path the action's validation accepts — unlike `*`, which it rejects
+        # for not starting with `:`.
+        out = _run_main(dep_map, _maven_alert("com.vuln:vuln"),
+                        config=merge_config(non_production_modules=[":"]))
+        self.assertTrue(out.startswith("skip\t"), out)
+        self.assertIn("Directly declared", out)
+
+    def test_excluded_and_unreachable_are_both_reported(self):
+        dep_map = {
+            "projects": {
+                ":sample": _project_entry("root", True,
+                                          copy.deepcopy(self.PROD_OCC)),
+                ":foreign:demo": _project_entry("foreign", False,
+                                                copy.deepcopy(self.PROD_OCC)),
+            },
+            "buildscriptClasspath": {},
+        }
+        out = _run_main(dep_map, _maven_alert("com.vuln:vuln"),
+                        config=merge_config(non_production_modules=[":sample"]))
+        self.assertTrue(out.startswith("dismiss\t"), out)
+        self.assertIn(":sample", out)
+        self.assertIn(":foreign:demo", out)
+
+
+class TestIgnoredCountSurvivesCommentTruncation(unittest.TestCase):
+    """The ignored-count clause is the audit trail for a module filter. The
+    Dependabot API caps `dismissed_comment` at 280 characters and the
+    formatter truncates from the tail, so the clause has to survive the worst
+    primary this categorizer can produce — including the longest run URL."""
+
+    fmt = load("format-dismissal-comment.py")
+
+    # The longest repo in the fleet; the run URL is appended to every comment
+    # and eats the character budget.
+    LONGEST_URL = ("https://github.com/infinum/android-github-actions-workflows"
+                   "/actions/runs/46406566300")
+
+    def _worst_primary(self):
+        # Several safe categories (longest breakdown) plus both ignored kinds.
+        occs = [{"project": ":app", "config": c} for c in
+                ("testImplementation", "testRuntimeClasspath",
+                 "debugUnitTestCompileClasspath", "androidLintTool")]
+        verdicts = [("safe", "test source set: x"),
+                    ("safe", "test source set: x"),
+                    ("safe", "non-production variant: debugUnitTest (x)"),
+                    ("safe", "build-tooling configuration: androidLintTool")]
+        return cat.format_safe_summary(occs, verdicts, 3, 4)
+
+    def test_both_ignored_counts_survive_the_280_char_cap(self):
+        primary, detail = self._worst_primary()
+        comment = self.fmt.compose(primary, detail, self.LONGEST_URL)
+        self.assertLessEqual(len(comment), 280, comment)
+        self.assertIn("4 in non-production modules", comment)
+        self.assertIn("3 in unreachable included-build modules", comment)
+
+    def test_ignored_counts_survive_even_an_absurd_run_url(self):
+        # The guarantee must come from ordering, not from the budget happening
+        # to be big enough for today's repository names.
+        primary, detail = self._worst_primary()
+        url = "https://github.com/infinum/" + ("x" * 90) + "/actions/runs/46406566300"
+        comment = self.fmt.compose(primary, detail, url)
+        self.assertLessEqual(len(comment), 280, comment)
+        self.assertIn("Ignored: 4 in non-production modules, "
+                      "3 in unreachable included-build modules.", comment)
+
+    def test_ignored_clause_is_one_unit_not_two_sentences(self):
+        # Two separate sentences would let the tail-truncation drop one and
+        # keep the other, which is how this was missed the first time.
+        primary, _ = self._worst_primary()
+        self.assertEqual(primary.count("Ignored:"), 1, primary)
+        self.assertNotIn("were ignored.", primary)
+        # It must precede the category breakdown, so tail-truncation eats the
+        # breakdown rather than the audit trail.
+        self.assertLess(primary.index("Ignored:"), primary.index(" In "), primary)
+
+    def test_single_kind_still_reported(self):
+        occs = [{"project": ":app", "config": "testImplementation"}]
+        verdicts = [("safe", "test source set: x")]
+        only_excluded, _ = cat.format_safe_summary(occs, verdicts, 0, 2)
+        self.assertIn("Ignored: 2 in non-production modules.", only_excluded)
+        only_unreachable, _ = cat.format_safe_summary(occs, verdicts, 5, 0)
+        self.assertIn("Ignored: 5 in unreachable included-build modules.",
+                      only_unreachable)
+        neither, _ = cat.format_safe_summary(occs, verdicts, 0, 0)
+        self.assertNotIn("Ignored:", neither)
+

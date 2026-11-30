@@ -70,7 +70,30 @@ alerts are dismissed.
 | `trusted-source-scopes` | no | `buildscript` | Scopes (one per line) where the trusted-source rule applies. Allowed: `buildscript`, `production`, `codegen-main`. |
 | `production-build-types` | no | `release` | Build type names (lowercase, one per line) considered production-shipping. |
 | `production-variants` | no | `""` | Exact variant names (one per line); when non-empty, overrides `production-build-types`. |
+| `non-production-modules` | no | `""` | Gradle project paths (one per line) that never ship — a `:sample` demo app, a benchmark harness, an internal test app. Occurrences there are dropped before the verdict. Matched as case-sensitive globs, so `:sample` and `:features:*:demo` both work; the buildscript classpath is never filtered. |
 | `currency-threshold` | no | `latest` | How current a trusted top-level must be: `latest` (exact) or `same-minor` (any patch in the latest `major.minor`). |
+
+#### Excluding modules that never ship
+
+Reachability already drops included-build modules that no root-build module
+consumes. It cannot help with a module that *is* part of the root build but
+still never ships — a `:sample` demo app, a benchmark harness, an internal
+test app. Without `non-production-modules`, a CVE reaching only such a module
+keeps an alert open forever and someone ends up dismissing it by hand.
+
+```yaml
+with:
+  non-production-modules: |
+    :sample
+    :benchmark
+    :features:*:demo
+```
+
+Every occurrence in a matching module is dropped before the verdict, exactly
+as unreachable included-build modules are, and the dismissal comment and job
+summary say how many were ignored so the decision stays auditable. The
+buildscript classpath is never filtered: it is keyed by project path, but it
+governs the build itself rather than any one module.
 
 ### Secrets
 

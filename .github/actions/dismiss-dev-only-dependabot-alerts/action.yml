@@ -57,6 +57,15 @@ inputs:
       Exact variant names (one per line) treated as production-shipping. When
       non-empty this overrides `production-build-types` — only these variant
       prefixes count as production.
+  non-production-modules:
+    default: ""
+    description: |
+      Gradle project paths (one per line) that never ship — a `:sample` demo
+      app, a benchmark harness, an internal test app. Every occurrence in a
+      matching module is dropped before the verdict, the same way unreachable
+      included-build modules are. Paths are matched as case-sensitive globs,
+      so `:sample` and `:features:*:demo` both work. Never filters the
+      buildscript classpath. Default: empty, which excludes nothing.
   currency-threshold:
     default: "latest"
     description: |
@@ -146,6 +155,7 @@ runs:
         TRUSTED_SOURCE_SCOPES: ${{ inputs.trusted-source-scopes }}
         PRODUCTION_BUILD_TYPES: ${{ inputs.production-build-types }}
         PRODUCTION_VARIANTS: ${{ inputs.production-variants }}
+        NON_PRODUCTION_MODULES: ${{ inputs.non-production-modules }}
         CURRENCY_THRESHOLD: ${{ inputs.currency-threshold }}
       run: |
         set -euo pipefail
@@ -181,12 +191,23 @@ runs:
                   f"Allowed: 'latest', 'same-minor'", file=sys.stderr)
             sys.exit(1)
 
+        # A Gradle project path always starts with ':'. A bare `sample` would
+        # silently match nothing, so reject it rather than no-op.
+        non_production_modules = parse_multiline("NON_PRODUCTION_MODULES")
+        malformed = [m for m in non_production_modules if not m.startswith(":")]
+        if malformed:
+            print(f"::error::Invalid non-production-modules value(s): {malformed}. "
+                  f"Gradle project paths must start with ':' (e.g. ':sample').",
+                  file=sys.stderr)
+            sys.exit(1)
+
         config = {
             "trusted_sources": trusted_sources,
             "trusted_source_scopes": scopes,
             "production_build_types": parse_multiline("PRODUCTION_BUILD_TYPES"),
             "production_variants": parse_multiline("PRODUCTION_VARIANTS"),
             "currency_threshold": threshold,
+            "non_production_modules": non_production_modules,
         }
         with open("build/dependabot-tools/dismiss-config.json", "w") as f:
             json.dump(config, f, indent=2)
@@ -245,8 +266,10 @@ runs:
         SCOPES_TICKED=$(jq -r '.trusted_source_scopes | map("`" + . + "`") | join(", ")' "$CONFIG")
         PROD_BT_TICKED=$(jq -r '.production_build_types | map("`" + . + "`") | join(", ")' "$CONFIG")
         PROD_V_TICKED=$(jq -r '.production_variants | map("`" + . + "`") | join(", ")' "$CONFIG")
+        NON_PROD_MODULES_TICKED=$(jq -r '.non_production_modules | map("`" + . + "`") | join(", ")' "$CONFIG")
         THRESHOLD=$(jq -r '.currency_threshold' "$CONFIG")
         PROD_V_DISPLAY=${PROD_V_TICKED:-_none_}
+        NON_PROD_MODULES_DISPLAY=${NON_PROD_MODULES_TICKED:-_none_}
 
         {
           echo "## Configuration"
@@ -257,6 +280,7 @@ runs:
           echo "| Trusted-source scopes | ${SCOPES_TICKED} | Where the trusted-source rule applies. Other scopes (\`production\`, \`codegen-main\`) stay closed unless explicitly added. |"
           echo "| Production build types | ${PROD_BT_TICKED} | Build types whose \`CompileClasspath\`/\`RuntimeClasspath\` configs count as production-shipping. |"
           echo "| Production variants (override) | ${PROD_V_DISPLAY} | When non-empty, replaces \`production-build-types\` with an exact variant list. |"
+          echo "| Non-production modules | ${NON_PROD_MODULES_DISPLAY} | Gradle project paths (glob-matched) that never ship. Occurrences there are dropped before the verdict; the buildscript classpath is never filtered. |"
           echo "| Currency threshold | \`${THRESHOLD}\` | How close to the latest Maven release a trusted top-level must be. \`latest\` = exact match; \`same-minor\` = same \`major.minor\`. |"
           echo "| Dry run | \`${DRY_RUN}\` | When \`true\`, decisions are logged but no alerts are dismissed. |"
           echo ""
@@ -269,7 +293,7 @@ runs:
           echo "- **Build tooling** (lint checks, Detekt, Jacoco, Dokka, etc.)"
           echo "- **Trusted-source transitives** in opted-in scopes, when the trusted top-level is current"
           echo ""
-          echo "Otherwise the verdict is **skipped** — the alert stays open for human review. Occurrences in unreachable included-build modules are ignored. Click any alert number below to open it on GitHub."
+          echo "Otherwise the verdict is **skipped** — the alert stays open for human review. Occurrences in unreachable included-build modules, and in modules matched by \`non-production-modules\`, are ignored. Click any alert number below to open it on GitHub."
           echo ""
           echo "| Alert | Package | Severity | Decision | Reason |"
           echo "| ----- | ------- | -------- | -------- | ------ |"

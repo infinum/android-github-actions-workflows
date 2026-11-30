@@ -61,6 +61,18 @@ on:
           Exact variant names (one per line) treated as production-shipping. When
           non-empty this overrides `production-build-types` — only these variant
           prefixes count as production.
+      non-production-modules:
+        type: string
+        required: false
+        default: ""
+        description: |
+          Gradle project paths (one per line) that never ship — a `:sample`
+          demo app, a benchmark harness, an internal test app. Every
+          occurrence in a matching module is dropped before the verdict, the
+          same way unreachable included-build modules are. Paths are matched
+          as case-sensitive globs, so `:sample` and `:features:*:demo` both
+          work. Never filters the buildscript classpath. Default: empty, which
+          excludes nothing.
       currency-threshold:
         type: string
         required: false
@@ -155,4 +167,5 @@ jobs:
           trusted-source-scopes: ${{ inputs.trusted-source-scopes }}
           production-build-types: ${{ inputs.production-build-types }}
           production-variants: ${{ inputs.production-variants }}
+          non-production-modules: ${{ inputs.non-production-modules }}
           currency-threshold: ${{ inputs.currency-threshold }}

@@ -7,7 +7,8 @@ Reads:
   - alert JSON from stdin (one alert from the GitHub Dependabot alerts API)
   - dep-config-map JSON via --dep-map (produced by parse-gradle-deps.py)
   - dismiss-config.json via --config (trusted_sources, trusted_source_scopes,
-    production_build_types, production_variants, currency_threshold)
+    production_build_types, production_variants, currency_threshold,
+    non_production_modules)
   - trusted-currency JSON via --currency-map (produced by build-trusted-currency.py)
 
 Writes a single tab-separated line to stdout:
@@ -16,6 +17,7 @@ where <decision> is "dismiss" or "skip". Exit code is always 0 unless inputs
 are malformed.
 """
 import argparse
+import fnmatch
 import json
 import re
 import sys
@@ -71,6 +73,17 @@ def matches_trusted_pattern(coord: str, patterns: list) -> bool:
         elif p == coord:
             return True
     return False
+
+
+def matches_module_pattern(project_path: str, patterns: list) -> bool:
+    """True when a Gradle project path is matched by one of `patterns`.
+
+    Patterns are shell-style globs over the whole path (`:sample`,
+    `:features:*:demo`), matched case-sensitively because Gradle project paths
+    are. `*` matches any run of characters, `:` included, so `:features:*:demo`
+    also matches a deeper `:features:a:b:demo`.
+    """
+    return any(fnmatch.fnmatchcase(project_path, p) for p in patterns)
 
 
 def extract_classpath_variant(name: str) -> Optional[str]:
@@ -191,13 +204,16 @@ def categorize_occurrence(occ: dict, pkg_name: str, config: dict, currency_map: 
     return ("safe", f"build-tooling configuration: {name}")
 
 
-def find_occurrences(pkg_name: str, dep_map: dict) -> list:
+def find_occurrences(pkg_name: str, dep_map: dict,
+                     non_production_modules: Optional[list] = None) -> list:
+    non_production_modules = non_production_modules or []
     occurrences = []
     for proj_path, proj_data in dep_map.get("projects", {}).items():
         # Tags from composite-build-aware parser. Older single-build dep maps
         # don't set these; treat as root + reachable so existing behavior holds.
         build = proj_data.get("build", "root")
         reachable = proj_data.get("reachable", True)
+        excluded = matches_module_pattern(proj_path, non_production_modules)
         for config_name, config_data in proj_data.get("configurations", {}).items():
             for dep in config_data.get("allDeps", []):
                 if coord_of(dep.get("id", "")) == pkg_name:
@@ -207,11 +223,14 @@ def find_occurrences(pkg_name: str, dep_map: dict) -> list:
                         "via": "project",
                         "build": build,
                         "reachable": reachable,
+                        "non_production_module": excluded,
                         "top_levels": list(dep.get("topLevels", [])),
                     })
     for proj_path, bs_data in dep_map.get("buildscriptClasspath", {}).items():
         # The buildscript classpath always belongs to the root build and is
         # reachable by definition (it determines how the build itself runs).
+        # It is keyed by project path, but it governs the build rather than the
+        # module, so `non_production_modules` must never filter it out.
         for dep in bs_data.get("allDeps", []):
             if coord_of(dep.get("id", "")) == pkg_name:
                 occurrences.append({
@@ -220,6 +239,7 @@ def find_occurrences(pkg_name: str, dep_map: dict) -> list:
                     "via": "buildscript",
                     "build": "root",
                     "reachable": True,
+                    "non_production_module": False,
                     "top_levels": list(dep.get("topLevels", [])),
                 })
     return occurrences
@@ -289,8 +309,45 @@ def format_unsafe_reason(occ: dict, reason: str) -> str:
     return f"{loc}: {reason}"
 
 
+def format_module_list(occs: list) -> str:
+    """Comma-separated, de-duplicated module paths, capped at six."""
+    modules = sorted({o["project"] for o in occs})
+    shown = ", ".join(modules[:6])
+    more = "" if len(modules) <= 6 else f" (+{len(modules) - 6} more)"
+    return f"{shown}{more}"
+
+
+def format_dropped_only_summary(excluded_occs: list,
+                                unreachable_occs: list) -> str:
+    """Primary reason for a dismiss where every occurrence was dropped before
+    judging — all in caller-excluded modules, all in unreachable included-build
+    modules, or a mix. Both lists enumerate only the modules where THIS package
+    was found, not every dropped module in the build."""
+    if excluded_occs and unreachable_occs:
+        return (
+            "Only used by excluded non-production module(s): "
+            f"{format_module_list(excluded_occs)} and unreachable "
+            "included-build module(s): "
+            f"{format_module_list(unreachable_occs)}. Neither ships, so the "
+            "vulnerable code cannot reach production."
+        )
+    if excluded_occs:
+        return (
+            "Only used by excluded non-production module(s): "
+            f"{format_module_list(excluded_occs)}. They are excluded by "
+            "`non-production-modules`, so the vulnerable code cannot reach "
+            "production."
+        )
+    return (
+        "Only used by unreachable included-build module(s): "
+        f"{format_module_list(unreachable_occs)}. No root module consumes "
+        "them, so the vulnerable code cannot reach the shipped APK."
+    )
+
+
 def format_safe_summary(reachable_occs: list, verdicts: list,
-                        unreachable_count: int) -> tuple:
+                        unreachable_count: int,
+                        excluded_count: int = 0) -> tuple:
     """Returns (primary, detail) for a dismiss where every reachable
     occurrence was safe."""
     from collections import Counter
@@ -300,20 +357,30 @@ def format_safe_summary(reachable_occs: list, verdicts: list,
         categories[safe_category(reason)] += 1
 
     n = len(reachable_occs)
+
+    # Order matters. The dismissal comment is capped at 280 characters and
+    # `format-dismissal-comment.py` truncates from the tail, so whatever goes
+    # last is what gets dropped. The ignored counts are the audit trail for a
+    # module filter, so they go BEFORE the per-category breakdown: a long
+    # comment then loses breakdown detail — which the job summary still shows
+    # in full — instead of silently hiding that occurrences were skipped.
+    ignored = []
+    if excluded_count:
+        ignored.append(f"{excluded_count} in non-production modules")
+    if unreachable_count:
+        ignored.append(f"{unreachable_count} in unreachable included-build modules")
+    ignored_clause = (" Ignored: " + ", ".join(ignored) + ".") if ignored else ""
+
     if len(categories) == 1:
-        cat_name = next(iter(categories))
-        primary = (f"Safe everywhere reachable — {n} occurrence(s), "
-                   f"all in {cat_name}.")
+        tail = f" All in {next(iter(categories))}."
     else:
         breakdown = ", ".join(
             f"{cat} ({count})" for cat, count in categories.most_common()
         )
-        primary = (f"Safe everywhere reachable — {n} occurrence(s): "
-                   f"{breakdown}.")
+        tail = f" In {breakdown}."
 
-    if unreachable_count:
-        primary += (f" {unreachable_count} more occurrence(s) in unreachable "
-                    "included-build modules were ignored.")
+    primary = (f"Safe everywhere reachable — {n} occurrence(s)."
+               + ignored_clause + tail)
 
     configs = sorted({o["config"] for o in reachable_occs})
     if len(configs) <= 3:
@@ -364,27 +431,26 @@ def main() -> None:
     with open(args.currency_map) as f:
         currency_map = json.load(f)
 
-    occurrences = find_occurrences(pkg_name, dep_map)
+    occurrences = find_occurrences(
+        pkg_name, dep_map, config.get("non_production_modules", [])
+    )
     if not occurrences:
         emit("skip", f"No occurrence of `{pkg_name}` found in the resolved "
                      "dependency graph.")
         return
 
-    reachable_occs = [o for o in occurrences if o.get("reachable", True)]
-    unreachable_occs = [o for o in occurrences if not o.get("reachable", True)]
+    # Two kinds of occurrence are dropped before judging: modules the caller
+    # declared non-production, and included-build modules no root module can
+    # reach. Exclusion is checked first so an excluded module is reported as
+    # excluded rather than as unreachable.
+    excluded_occs = [o for o in occurrences if o.get("non_production_module")]
+    rest = [o for o in occurrences if not o.get("non_production_module")]
+    reachable_occs = [o for o in rest if o.get("reachable", True)]
+    unreachable_occs = [o for o in rest if not o.get("reachable", True)]
 
     if not reachable_occs:
-        # `unreachable_occs` enumerates only the modules where THIS package
-        # was found — not every unreachable module in the composite.
-        modules = sorted({o["project"] for o in unreachable_occs})
-        shown = ", ".join(modules[:6])
-        more = "" if len(modules) <= 6 else f" (+{len(modules) - 6} more)"
-        primary = (
-            "Only used by unreachable included-build module(s): "
-            f"{shown}{more}. No root module consumes them, so the vulnerable "
-            "code cannot reach the shipped APK."
-        )
-        emit("dismiss", primary)
+        emit("dismiss", format_dropped_only_summary(excluded_occs,
+                                                    unreachable_occs))
         return
 
     verdicts = [
@@ -403,7 +469,7 @@ def main() -> None:
         return
 
     primary, detail = format_safe_summary(
-        reachable_occs, verdicts, len(unreachable_occs)
+        reachable_occs, verdicts, len(unreachable_occs), len(excluded_occs)
     )
     emit("dismiss", primary, detail)
 
