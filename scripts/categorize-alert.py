@@ -357,23 +357,30 @@ def format_safe_summary(reachable_occs: list, verdicts: list,
         categories[safe_category(reason)] += 1
 
     n = len(reachable_occs)
+
+    # Order matters. The dismissal comment is capped at 280 characters and
+    # `format-dismissal-comment.py` truncates from the tail, so whatever goes
+    # last is what gets dropped. The ignored counts are the audit trail for a
+    # module filter, so they go BEFORE the per-category breakdown: a long
+    # comment then loses breakdown detail — which the job summary still shows
+    # in full — instead of silently hiding that occurrences were skipped.
+    ignored = []
+    if excluded_count:
+        ignored.append(f"{excluded_count} in non-production modules")
+    if unreachable_count:
+        ignored.append(f"{unreachable_count} in unreachable included-build modules")
+    ignored_clause = (" Ignored: " + ", ".join(ignored) + ".") if ignored else ""
+
     if len(categories) == 1:
-        cat_name = next(iter(categories))
-        primary = (f"Safe everywhere reachable — {n} occurrence(s), "
-                   f"all in {cat_name}.")
+        tail = f" All in {next(iter(categories))}."
     else:
         breakdown = ", ".join(
             f"{cat} ({count})" for cat, count in categories.most_common()
         )
-        primary = (f"Safe everywhere reachable — {n} occurrence(s): "
-                   f"{breakdown}.")
+        tail = f" In {breakdown}."
 
-    if unreachable_count:
-        primary += (f" {unreachable_count} more occurrence(s) in unreachable "
-                    "included-build modules were ignored.")
-    if excluded_count:
-        primary += (f" {excluded_count} more occurrence(s) in non-production "
-                    "modules were ignored.")
+    primary = (f"Safe everywhere reachable — {n} occurrence(s)."
+               + ignored_clause + tail)
 
     configs = sorted({o["config"] for o in reachable_occs})
     if len(configs) <= 3:
